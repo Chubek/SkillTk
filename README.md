@@ -12,11 +12,12 @@ This repository currently provides a single CLI entrypoint: `skilltk.py`.
   - source-based files
 - Multiple generation modes:
   - `generate`
-  - `preprocess` (two-stage prompt synthesis)
+  - `preprocess` (meta-prompt to final prompt conversion)
   - `self`
   - `enrich`
   - `template`
 - Resource processing (`copy`, `git-clone`)
+- Dependency retrieval into `dependencies/`
 - Post-generation hooks
 - JSON schema for manifest validation (`manifests/MANIFEST.schema.json`)
 
@@ -74,10 +75,10 @@ python3 skilltk.py <command> [options]
 Top-level help:
 
 ```text
-usage: skilltk.py [-h] {init,generate} ...
+usage: skilltk.py [-h] {init,generate,preprocess} ...
 
 positional arguments:
-  {init,generate}
+  {init,generate,preprocess}
 
 options:
   -h, --help       show this help message and exit
@@ -132,6 +133,20 @@ Behavior:
 - Processes resources
 - Runs post hooks (`hooks.post-generate`)
 
+#### `preprocess`
+Preprocesses manifest prompts in-place.
+
+```bash
+python3 skilltk.py preprocess
+```
+
+Behavior:
+- Loads `MANIFEST.yaml` first, falls back to `MANIFEST.json`
+- For every `mode: preprocess`, sends `prompt` (meta-prompt) to LLM
+- Replaces prompt with generated final prompt
+- Converts mode from `preprocess` to `generate`
+- Backs up old manifest to `_<manifest-name>` and writes the new manifest
+
 ## Manifest Overview
 
 Top-level keys:
@@ -143,6 +158,7 @@ Top-level keys:
 - `generation` (optional defaults)
 - `files` (required)
 - `resources` (optional)
+- `dependencies` (optional)
 - `hooks` (optional)
 - `agents` (optional)
 
@@ -167,38 +183,62 @@ Each section supports `mode`:
 ### Source file (`source`)
 Supports the same mode semantics as sections.
 
+## Dependencies
+
+Dependencies are declarative external assets (libraries/apps/datasets) that can be retrieved before generation.
+
+Each dependency object contains:
+
+- `id`
+- `name`
+- `type` (`library`, `application`, `dataset`)
+- `description`
+- `retrieval-script` (shell script run inside that dependency's directory)
+
+Runtime behavior:
+
+- Dependencies are retrieved into `output_dir/dependencies/<id>/`.
+- A summary file is emitted at `output_dir/dependencies/DEPENDENCIES.md`.
+- If `SKILL.md` is generated, a `## Dependencies` section is appended with all dependency entries.
+- Prompts can reference dependencies with macros:
+  - `$dep(id)` -> replaced with dependency id/name/type/description
+  - `$depfile(id, relative/path)` -> inlines file contents from `dependencies/<id>/relative/path`
+- Macro expansion is applied for normal generation prompts and preprocess/meta-prompts.
+
 ## Preprocess Pipeline
 
 Preprocess is prompt synthesis before final artifact generation.
 
 ### Trigger
-Use:
+Use one of these patterns:
 
 ```yaml
-prompt: preprocess
+mode: preprocess
+prompt: "Generate a detailed final prompt for ..."
 ```
 
-on a `generate` or `preprocess` mode section/source.
+or:
 
-### Required companion block
-When `prompt: preprocess` is used, include a `preprocess` object:
-
-- `strategy` (string)
-- `instructions` (string)
-- `context` (array of strings)
-- `generation` (optional generation overrides for preprocess stage)
+```yaml
+mode: generate
+prompt: preprocess
+preprocess:
+  strategy: synthesize
+  instructions: ...
+  context: [...]
+```
 
 ### Runtime behavior
 
-1. `resolve_prompt(...)` checks `prompt`.
-2. If prompt is not `preprocess`, it is used directly.
-3. If prompt is `preprocess`, runtime:
-   - reads `preprocess` block
-   - merges generation defaults + item generation + preprocess generation
-   - runs `run_preprocess(...)` to synthesize a detailed final prompt
-4. Final prompt is then used for normal artifact generation.
+Two supported flows:
 
-This keeps preprocess deterministic and explicit while preserving old manifests.
+1. `skilltk preprocess` flow:
+   - reads meta-prompts from items with `mode: preprocess`
+   - generates final prompts
+   - rewrites manifest (`mode` -> `generate`, `prompt` -> final prompt)
+2. inline preprocess flow during `skilltk generate`:
+   - when `prompt: preprocess`, `resolve_prompt(...)` calls `run_preprocess(...)`
+   - generated prompt is used immediately for final generation
 
 ## Generation Defaults and Overrides
 

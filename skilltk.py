@@ -122,6 +122,15 @@ DEFAULT_MANIFEST = {
             "to": "foo"
         }
     ],
+    "dependencies": [
+        {
+            "id": "example-lib",
+            "name": "ExampleLib",
+            "type": "library",
+            "description": "Example dependency used by generated scripts.",
+            "retrieval-script": "mkdir -p example-lib && echo 'example' > example-lib/README.txt"
+        }
+    ],
 
     "hooks": {
         "post-generate": [
@@ -164,6 +173,25 @@ def load_manifest() -> tuple[dict[str, Any], pathlib.Path]:
     die("No MANIFEST.yaml or MANIFEST.json found.")
 
 
+def save_manifest(
+    manifest: dict[str, Any],
+    path: pathlib.Path
+) -> None:
+    if path.suffix == ".yaml":
+        if yaml is None:
+            die("PyYAML not installed.")
+        with path.open("w") as f:
+            yaml.dump(manifest, f, sort_keys=False)
+        return
+
+    if path.suffix == ".json":
+        with path.open("w") as f:
+            json.dump(manifest, f, indent=2)
+        return
+
+    die(f"Unsupported manifest format: {path}")
+
+
 def ensure_parent(path: pathlib.Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -178,6 +206,13 @@ def write_text_file(path: pathlib.Path, content: str) -> None:
 def read_text(path: pathlib.Path) -> str:
     with path.open("r") as f:
         return f.read()
+
+
+def format_dependency(dep: dict[str, Any]) -> str:
+    return (
+        f"{dep['id']}: {dep.get('name', dep['id'])} "
+        f"({dep.get('type', 'library')}) - {dep.get('description', '')}"
+    )
 
 
 # ============================================================
@@ -242,11 +277,52 @@ def merge_generation(
     return result
 
 
+def resolve_dependency_tokens(
+    prompt: str,
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
+) -> str:
+    # Expand dependency macros in prompts before LLM calls.
+    for dep_id, dep in dependencies_index.items():
+        token = f"$dep({dep_id})"
+        if token in prompt:
+            prompt = prompt.replace(token, format_dependency(dep))
+
+    marker = "$depfile("
+    while marker in prompt:
+        start = prompt.find(marker)
+        end = prompt.find(")", start)
+        if end == -1:
+            break
+        expr = prompt[start + len(marker):end]
+        parts = [p.strip() for p in expr.split(",", 1)]
+        if len(parts) != 2:
+            replacement = "[invalid $depfile usage]"
+        else:
+            dep_id, rel_path = parts
+            dep = dependencies_index.get(dep_id)
+            if not dep:
+                replacement = f"[missing dependency: {dep_id}]"
+            else:
+                path = dependencies_dir / dep_id / rel_path
+                if not path.exists() or not path.is_file():
+                    replacement = f"[missing dependency file: {dep_id}/{rel_path}]"
+                else:
+                    replacement = (
+                        f"\n\n[Dependency File: {dep_id}/{rel_path}]\n"
+                        f"{read_text(path)}\n"
+                    )
+        prompt = prompt[:start] + replacement + prompt[end + 1:]
+    return prompt
+
+
 def run_preprocess(
     client: OpenAI,
     model: str,
     preprocess: dict[str, Any],
-    generation: dict[str, Any]
+    generation: dict[str, Any],
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
 ) -> str:
     # Preprocess is a first-stage prompt synthesis pass.
     strategy = preprocess.get("strategy", "synthesize")
@@ -278,6 +354,11 @@ def run_preprocess(
         ])
 
     preprocess_prompt = "\n".join(prompt_parts)
+    preprocess_prompt = resolve_dependency_tokens(
+        preprocess_prompt,
+        dependencies_index,
+        dependencies_dir
+    )
 
     return generate_text(
         client,
@@ -291,9 +372,16 @@ def resolve_prompt(
     client: OpenAI,
     model: str,
     item: dict[str, Any],
-    generation: dict[str, Any]
+    generation: dict[str, Any],
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
 ) -> str:
     prompt = item["prompt"]
+    prompt = resolve_dependency_tokens(
+        prompt,
+        dependencies_index,
+        dependencies_dir
+    )
 
     if prompt != "preprocess":
         return prompt
@@ -311,7 +399,9 @@ def resolve_prompt(
         client,
         model,
         preprocess,
-        preprocess_generation
+        preprocess_generation,
+        dependencies_index,
+        dependencies_dir
     )
 
 
@@ -319,7 +409,9 @@ def render_section(
     client: OpenAI,
     model: str,
     section: dict[str, Any],
-    generation_defaults: dict[str, Any]
+    generation_defaults: dict[str, Any],
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
 ) -> str:
 
     mode = section["mode"]
@@ -337,7 +429,9 @@ def render_section(
             client,
             model,
             section,
-            generation
+            generation,
+            dependencies_index,
+            dependencies_dir
         )
 
         return generate_text(
@@ -384,7 +478,9 @@ def render_sections_file(
     client: OpenAI,
     model: str,
     file_spec: dict[str, Any],
-    generation_defaults: dict[str, Any]
+    generation_defaults: dict[str, Any],
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
 ) -> str:
 
     output = []
@@ -398,7 +494,9 @@ def render_sections_file(
             client,
             model,
             section,
-            generation_defaults
+            generation_defaults,
+            dependencies_index,
+            dependencies_dir
         )
 
         output.append(body)
@@ -411,7 +509,9 @@ def render_source(
     client: OpenAI,
     model: str,
     source: dict[str, Any],
-    generation_defaults: dict[str, Any]
+    generation_defaults: dict[str, Any],
+    dependencies_index: dict[str, dict[str, Any]],
+    dependencies_dir: pathlib.Path
 ) -> str:
 
     mode = source["mode"]
@@ -429,7 +529,9 @@ def render_source(
             client,
             model,
             source,
-            generation
+            generation,
+            dependencies_index,
+            dependencies_dir
         )
 
         return generate_text(
@@ -552,6 +654,117 @@ def process_agents(
         write_text_file(path, json.dumps(agent, indent=2))
 
 
+def process_dependencies(
+    dependencies: list[dict[str, Any]],
+    output_dir: pathlib.Path
+) -> tuple[dict[str, dict[str, Any]], pathlib.Path]:
+    dependencies_dir = output_dir / "dependencies"
+    dependencies_dir.mkdir(parents=True, exist_ok=True)
+
+    index: dict[str, dict[str, Any]] = {}
+    lines = ["# Dependencies", ""]
+
+    for dep in dependencies:
+        dep_id = dep["id"]
+        index[dep_id] = dep
+        lines.append(f"- {format_dependency(dep)}")
+
+        dep_dir = dependencies_dir / dep_id
+        dep_dir.mkdir(parents=True, exist_ok=True)
+        retrieval_script = dep.get("retrieval-script")
+        if retrieval_script:
+            subprocess.run(
+                retrieval_script,
+                shell=True,
+                cwd=dep_dir,
+                check=True
+            )
+
+    write_text_file(
+        dependencies_dir / "DEPENDENCIES.md",
+        "\n".join(lines) + "\n"
+    )
+    return index, dependencies_dir
+
+
+def preprocess_manifest() -> None:
+    manifest, manifest_path = load_manifest()
+
+    config = manifest["config"]
+    generation_defaults = manifest.get("generation", {})
+    dependencies = manifest.get("dependencies", [])
+    dependencies_index = {dep["id"]: dep for dep in dependencies}
+    dependencies_dir = pathlib.Path("dependencies")
+    dependencies_dir.mkdir(parents=True, exist_ok=True)
+
+    client = create_client(config)
+    model = config["model"]
+
+    for file_spec in manifest["files"]:
+        if "sections" in file_spec:
+            for section in file_spec["sections"]:
+                if section.get("mode") != "preprocess":
+                    continue
+
+                generation = merge_generation(
+                    generation_defaults,
+                    section.get("generation")
+                )
+
+                meta_prompt = section["prompt"]
+                meta_prompt = resolve_dependency_tokens(
+                    meta_prompt,
+                    dependencies_index,
+                    dependencies_dir
+                )
+                final_prompt = generate_text(
+                    client,
+                    generation.get("model", model),
+                    meta_prompt,
+                    generation
+                )
+
+                section["prompt"] = final_prompt
+                section["mode"] = "generate"
+                section.pop("preprocess", None)
+
+        elif "source" in file_spec:
+            source = file_spec["source"]
+            if source.get("mode") != "preprocess":
+                continue
+
+            generation = merge_generation(
+                generation_defaults,
+                source.get("generation")
+            )
+
+            meta_prompt = source["prompt"]
+            meta_prompt = resolve_dependency_tokens(
+                meta_prompt,
+                dependencies_index,
+                dependencies_dir
+            )
+            final_prompt = generate_text(
+                client,
+                generation.get("model", model),
+                meta_prompt,
+                generation
+            )
+
+            source["prompt"] = final_prompt
+            source["mode"] = "generate"
+            source.pop("preprocess", None)
+
+    backup_path = manifest_path.with_name(
+        f"_{manifest_path.name}"
+    )
+    shutil.move(str(manifest_path), str(backup_path))
+    save_manifest(manifest, manifest_path)
+
+    print(f"Backed up: {backup_path}")
+    print(f"Wrote preprocessed manifest: {manifest_path}")
+
+
 def generate() -> None:
     manifest, _ = load_manifest()
 
@@ -569,6 +782,11 @@ def generate() -> None:
     output_dir.mkdir(
         parents=True,
         exist_ok=True
+    )
+
+    dependencies_index, dependencies_dir = process_dependencies(
+        manifest.get("dependencies", []),
+        output_dir
     )
 
     client = create_client(config)
@@ -589,7 +807,9 @@ def generate() -> None:
                 client,
                 model,
                 file_spec,
-                generation_defaults
+                generation_defaults,
+                dependencies_index,
+                dependencies_dir
             )
 
         elif "source" in file_spec:
@@ -597,7 +817,9 @@ def generate() -> None:
                 client,
                 model,
                 file_spec["source"],
-                generation_defaults
+                generation_defaults,
+                dependencies_index,
+                dependencies_dir
             )
 
         else:
@@ -606,6 +828,14 @@ def generate() -> None:
             )
 
         write_text_file(path, content)
+
+    skill_md = output_dir / "SKILL.md"
+    if skill_md.exists() and manifest.get("dependencies"):
+        dep_lines = ["", "## Dependencies", ""]
+        for dep in manifest["dependencies"]:
+            dep_lines.append(f"- {format_dependency(dep)}")
+        with skill_md.open("a") as f:
+            f.write("\n".join(dep_lines) + "\n")
 
     # --------------------------------------------------------
     # Resources
@@ -714,6 +944,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "generate"
     )
+    subparsers.add_parser(
+        "preprocess"
+    )
 
     return parser
 
@@ -730,6 +963,9 @@ def main() -> None:
 
     elif args.command == "generate":
         generate()
+
+    elif args.command == "preprocess":
+        preprocess_manifest()
 
     else:
         parser.print_help()

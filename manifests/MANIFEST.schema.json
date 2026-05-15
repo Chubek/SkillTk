@@ -60,6 +60,13 @@
       },
       "default": []
     },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Dependency"
+      },
+      "default": []
+    },
 
     "hooks": {
       "$ref": "#/$defs/Hooks"
@@ -440,6 +447,40 @@
         },
 
         "branch": {
+          "type": "string"
+        }
+      }
+    },
+    "Dependency": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "type",
+        "description",
+        "retrieval-script"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "library",
+            "application",
+            "dataset"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "retrieval-script": {
           "type": "string"
         }
       }
