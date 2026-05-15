@@ -531,6 +531,27 @@ def run_hooks(
         )
 
 
+def process_agents(
+    agents: list[dict[str, Any]],
+    output_dir: pathlib.Path
+) -> None:
+    if not agents:
+        return
+
+    agents_dir = output_dir / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    for index, agent in enumerate(agents, start=1):
+        # Keep agent output deterministic and filesystem-safe.
+        provider = str(agent.get("provider", "agent")).strip() or "agent"
+        mode = str(agent.get("mode", "mode")).strip() or "mode"
+        safe_provider = provider.replace("/", "-").replace(" ", "-")
+        safe_mode = mode.replace("/", "-").replace(" ", "-")
+
+        path = agents_dir / f"{index:02d}-{safe_provider}-{safe_mode}.json"
+        write_text_file(path, json.dumps(agent, indent=2))
+
+
 def generate() -> None:
     manifest, _ = load_manifest()
 
@@ -592,6 +613,15 @@ def generate() -> None:
 
     process_resources(
         manifest.get("resources", []),
+        output_dir
+    )
+
+    # --------------------------------------------------------
+    # Agents
+    # --------------------------------------------------------
+
+    process_agents(
+        manifest.get("agents", []),
         output_dir
     )
 
